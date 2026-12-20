@@ -1,21 +1,26 @@
 """Issue triage agent, traced with Sentry Agent Tracing.
 
-Span structure for one issue:
+The agent loop:
+    invoke_agent Issue Triage Agent            (gen_ai.invoke_agent)
+      |- chat <model>                          (gen_ai.chat, model decides a tool)
+      |- execute_tool fetch_issue              (gen_ai.execute_tool)
+      |- chat <model>                          (gen_ai.chat)
+      |- execute_tool list_labels
+      |- execute_tool search_issues
+      `- chat <model>                          (final answer, JSON triage)
 
-    invoke_agent Issue Triage Agent          (gen_ai.invoke_agent)
-      |- execute_tool fetch_issue            (gen_ai.execute_tool)
-      |- execute_tool search_issues          (gen_ai.execute_tool)
-      `- chat <model>                        (gen_ai.chat, auto-instrumented)
-
-The model call is instrumented automatically by the Sentry OpenAI
-integration. The agent and tool spans are manual, following
-https://docs.sentry.io/platforms/python/agent-tracing/manual-instrumentation/
+The model chooses the tools itself (OpenAI function calling); the tools are
+read-only calls to GitLab's public API. Every model and tool call lands in
+one Sentry trace with token usage and error status.
 
 Run:
     python agent.py 223 213 261
 
 Reproduce the bug from the blog post:
     $env:BROKEN_SEARCH="1"; python agent.py 223
+
+Dry run without keys (real GitLab calls, canned model answers):
+    $env:MOCK_LLM="1"; python agent.py 223
 """
 
 import json
@@ -32,6 +37,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 AGENT_NAME = "Issue Triage Agent"
+MAX_STEPS = 6
 
 # ---------------------------------------------------------------------------
 # Sentry: initialize once. Every span below lands in the same trace.
@@ -46,7 +52,7 @@ sentry_sdk.init(
 from openai import OpenAI  # noqa: E402
 
 # MOCK_LLM=1 lets the agent run without any API key (dry run / CI).
-# The GitLab tool calls are still real; only the model answer is canned.
+# The GitLab tool calls are still real; only the model answers are canned.
 MOCK_LLM = os.environ.get("MOCK_LLM") == "1"
 
 client = None
@@ -63,9 +69,53 @@ PROJECT = os.environ.get(
 )
 PROJECT_ID = quote(PROJECT, safe="")
 
+SYSTEM_PROMPT = (
+    "You are an issue triage agent for a GitLab project. Use the available "
+    "tools to gather context, then answer with strict JSON only: "
+    '{"summary": "...", "labels": ["...", "...", "..."], '
+    '"priority": "P1|P2|P3", "reason": "..."}'
+)
 
+TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_issue",
+            "description": "Read one issue (title, state, labels, body) from GitLab.",
+            "parameters": {
+                "type": "object",
+                "properties": {"iid": {"type": "integer"}},
+                "required": ["iid"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_issues",
+            "description": "Search issues by text and return the best matches.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_labels",
+            "description": "List the labels that exist in the project.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+
+# ---------------------------------------------------------------------------
+# Tool spans
+# ---------------------------------------------------------------------------
 def _tool_span(name: str, description: str, arguments: dict):
-    """Create a gen_ai.execute_tool span with the attributes Sentry expects."""
     return sentry_sdk.start_span(
         name=f"execute_tool {name}",
         attributes={
@@ -85,13 +135,23 @@ def _fail(span, exc: Exception) -> None:
     span.set_attribute("sentry.status.message", repr(exc))
 
 
+def _get(path: str, params: dict | None = None, retries: int = 2) -> requests.Response:
+    """GET with a small retry for transient GitLab errors."""
+    last = None
+    for attempt in range(retries + 1):
+        r = requests.get(f"{GITLAB_API}{path}", params=params, timeout=30)
+        if r.status_code < 500 and r.status_code != 429:
+            return r
+        last = r
+        time.sleep(1 + attempt)
+    return last
+
+
 def fetch_issue(iid: int) -> dict:
-    """Tool 1: read one issue from GitLab's public API."""
+    """Tool: read one issue from GitLab's public API."""
     with _tool_span("fetch_issue", "Read one issue from GitLab", {"iid": iid}) as span:
         try:
-            r = requests.get(
-                f"{GITLAB_API}/projects/{PROJECT_ID}/issues/{iid}", timeout=30
-            )
+            r = _get(f"/projects/{PROJECT_ID}/issues/{iid}")
             r.raise_for_status()
             j = r.json()
             issue = {
@@ -114,7 +174,7 @@ def fetch_issue(iid: int) -> dict:
 
 
 def search_issues(query: str) -> list[dict]:
-    """Tool 2: find issues with a similar title.
+    """Tool: find issues with a similar title.
 
     BROKEN_SEARCH=1 reproduces the bug from the post: the query is pasted
     straight into the URL. A '#' in the query starts a URL fragment, so
@@ -127,13 +187,14 @@ def search_issues(query: str) -> list[dict]:
         try:
             if os.environ.get("BROKEN_SEARCH") == "1":
                 # BUG: no URL encoding, the query is pasted into the URL
-                url = f"{GITLAB_API}/projects/{PROJECT_ID}/issues?search={query}&per_page=5"
-                r = requests.get(url, timeout=30)
-            else:
                 r = requests.get(
-                    f"{GITLAB_API}/projects/{PROJECT_ID}/issues",
-                    params={"search": query, "per_page": 5},
+                    f"{GITLAB_API}/projects/{PROJECT_ID}/issues?search={query}&per_page=5",
                     timeout=30,
+                )
+            else:
+                r = _get(
+                    f"/projects/{PROJECT_ID}/issues",
+                    params={"search": query, "per_page": 5},
                 )
             r.raise_for_status()
             results = [
@@ -150,30 +211,107 @@ def search_issues(query: str) -> list[dict]:
             raise
 
 
-def call_model(prompt: str) -> tuple[str, int, int]:
-    """Ask the LLM. Returns (answer, prompt_tokens, completion_tokens)."""
+def list_labels() -> list[str]:
+    """Tool: list the labels that exist in the project."""
+    with _tool_span("list_labels", "List project labels", {}) as span:
+        try:
+            r = _get(f"/projects/{PROJECT_ID}/labels", params={"per_page": 100})
+            r.raise_for_status()
+            names = [x["name"] for x in r.json()]
+            span.set_attribute(
+                "gen_ai.tool.call.result", json.dumps({"count": len(names)})
+            )
+            return names
+        except Exception as exc:  # noqa: BLE001
+            _fail(span, exc)
+            raise
+
+
+TOOLS = {
+    "fetch_issue": fetch_issue,
+    "search_issues": search_issues,
+    "list_labels": list_labels,
+}
+
+
+def execute_tool(name: str, arguments: dict) -> dict:
+    """Run a tool and turn its output/error into JSON for the model."""
+    try:
+        result = TOOLS[name](**arguments)
+        return {"ok": True, "result": result}
+    except Exception as exc:  # noqa: BLE001
+        # A failed tool does not kill the run; the model sees the error
+        # and can decide what to do next. Sentry marks the span as error.
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Model calls
+# ---------------------------------------------------------------------------
+def call_model(messages: list, state: dict):
+    """One model step. Returns (content, tool_calls, usage) where tool_calls
+    is a list of {"id", "name", "arguments"} dicts."""
     if MOCK_LLM:
-        return (
-            "[mock] Summary: dry run without an LLM key.\n"
-            "Labels: collector, config, bug\n"
-            "Priority: P2 (placeholder - run with a real key for a real answer)",
-            0,
-            0,
-        )
+        return mock_step(messages, state)
+
     resp = client.chat.completions.create(
         model=MODEL,
-        messages=[{"role": "user", "content": prompt}],
+        messages=messages,
+        tools=TOOL_DEFINITIONS,
+        tool_choice="auto",
         temperature=0.2,
     )
-    return (
-        resp.choices[0].message.content,
-        resp.usage.prompt_tokens,
-        resp.usage.completion_tokens,
-    )
+    msg = resp.choices[0].message
+    calls = []
+    for tc in msg.tool_calls or []:
+        try:
+            args = json.loads(tc.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        calls.append({"id": tc.id, "name": tc.function.name, "arguments": args})
+    return msg.content, calls, resp.usage
 
 
-def triage(iid: int) -> str:
-    """One agent run: invoke_agent -> tools -> model -> final answer."""
+def mock_step(messages: list, state: dict):
+    """Scripted stand-in for the model so the loop runs without a key."""
+    step = state.get("step", 0)
+    state["step"] = step + 1
+    if step == 0:
+        calls = [{"id": "mock_1", "name": "fetch_issue", "arguments": {"iid": state["iid"]}}]
+    elif step == 1:
+        calls = [{"id": "mock_2", "name": "list_labels", "arguments": {}}]
+    elif step == 2:
+        calls = [
+            {
+                "id": "mock_3",
+                "name": "search_issues",
+                "arguments": {"query": f"{state.get('title', '')} #{state['iid']}"},
+            }
+        ]
+    else:
+        content = json.dumps(
+            {
+                "summary": f"[mock] {state.get('title', 'issue')} (#{state['iid']})",
+                "labels": ["bug", "collector", "config"],
+                "priority": "P2",
+                "reason": "[mock] dry run without an LLM key",
+            },
+            indent=2,
+        )
+        return content, [], type("Usage", (), {"prompt_tokens": 0, "completion_tokens": 0})()
+
+    class _Usage:
+        prompt_tokens = 0
+        completion_tokens = 0
+
+    return None, calls, _Usage()
+
+
+# ---------------------------------------------------------------------------
+# Agent loop
+# ---------------------------------------------------------------------------
+def run_agent(iid: int) -> dict | None:
+    """invoke_agent -> (chat -> tool)* -> final JSON answer."""
     input_messages = [
         {
             "role": "user",
@@ -192,33 +330,71 @@ def triage(iid: int) -> str:
         # Groups every AI span of this issue into one Conversation.
         sentry_sdk.ai.set_conversation_id(f"triage-issue-{iid}")
 
-        issue = fetch_issue(iid)
-        similar = search_issues(f"{issue['title']} #{iid}")
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Triage issue #{iid}. Fetch it first."},
+        ]
+        state = {"iid": iid, "step": 0}
+        final = None
+        prompt_tokens = completion_tokens = 0
 
-        prompt = (
-            "You are triaging a GitLab issue. Reply with:\n"
-            "1. a one-line summary\n"
-            "2. three suggested labels\n"
-            "3. a priority (P1/P2/P3) with one reason\n\n"
-            f"Issue #{issue['iid']}: {issue['title']}\n"
-            f"State: {issue['state']} | Labels: {issue['labels']}\n\n"
-            f"{issue['body']}\n\n"
-            f"Similar issues found: {similar}"
-        )
+        for _ in range(MAX_STEPS):
+            content, calls, usage = call_model(messages, state)
+            prompt_tokens += getattr(usage, "prompt_tokens", 0)
+            completion_tokens += getattr(usage, "completion_tokens", 0)
 
-        answer, prompt_tokens, completion_tokens = call_model(prompt)
+            if not calls:
+                final = content
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [
+                        {
+                            "id": c["id"],
+                            "type": "function",
+                            "function": {
+                                "name": c["name"],
+                                "arguments": json.dumps(c["arguments"]),
+                            },
+                        }
+                        for c in calls
+                    ],
+                }
+            )
+            for c in calls:
+                result = execute_tool(c["name"], c["arguments"])
+                if c["name"] == "fetch_issue" and result.get("ok"):
+                    state["title"] = result["result"]["title"]
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": c["id"],
+                        "content": json.dumps(result)[:4000],
+                    }
+                )
+
+        if final is None:
+            final = json.dumps({"error": "agent stopped after MAX_STEPS"})
 
         agent_span.set_attribute(
             "gen_ai.output.messages",
             json.dumps(
-                [{"role": "assistant", "parts": [{"type": "text", "content": answer}]}]
+                [{"role": "assistant", "parts": [{"type": "text", "content": final}]}]
             ),
         )
+        agent_span.set_attribute("gen_ai.usage.prompt_tokens", prompt_tokens)
+        agent_span.set_attribute("gen_ai.usage.completion_tokens", completion_tokens)
 
         print(f"\n--- issue #{iid} ---")
-        print(answer)
+        try:
+            print(json.dumps(json.loads(final), indent=2))
+        except (json.JSONDecodeError, TypeError):
+            print(final)
         print(f"[tokens] prompt={prompt_tokens} completion={completion_tokens}")
-        return answer
+        return final
 
 
 if __name__ == "__main__":
@@ -226,7 +402,7 @@ if __name__ == "__main__":
     for iid in iids:
         started = time.time()
         try:
-            triage(iid)
+            run_agent(iid)
         except Exception as exc:  # noqa: BLE001
             sentry_sdk.capture_exception(exc)
             print(f"\n--- issue #{iid} FAILED: {exc}")

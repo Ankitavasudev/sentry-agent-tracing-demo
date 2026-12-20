@@ -2,3 +2,4 @@ sentry-sdk>=3.0
 openai>=1.40
 requests
 python-dotenv
+pytest
