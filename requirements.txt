@@ -3,3 +3,6 @@ openai>=1.40
 requests
 python-dotenv
 pytest
+fastapi
+uvicorn
+httpx

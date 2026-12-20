@@ -17,18 +17,18 @@ OUT_DIR = "_site"
 
 
 def card(iid: int) -> str:
-    issue = agent.fetch_issue(iid)  # live GitLab data
-    final = agent.run_agent(iid)
-    try:
-        triage = json.loads(final)
-    except (json.JSONDecodeError, TypeError):
-        triage = {"summary": final, "labels": [], "priority": "-", "reason": ""}
+    res = agent.run_agent(iid)  # live GitLab data + agent run
+    issue = res["issue"]
+    triage = res["triage"] or {
+        "summary": res["final"],
+        "labels": [],
+        "priority": "-",
+        "reason": "",
+    }
 
-    issue_url = (
-        f"https://gitlab.com/{agent.PROJECT}/-/work_items/{issue['iid']}"
-    )
+    issue_url = issue["url"]
     real_labels = "".join(
-        f"<span class='tag real'>{html.escape(x)}</span>" for x in issue["labels"]
+        f"<span class='tag real'>{html.escape(x)}</span>" for x in issue.get("labels", [])
     ) or "<span class='muted'>none</span>"
     suggested = "".join(
         f"<span class='tag'>{html.escape(x)}</span>" for x in triage.get("labels", [])

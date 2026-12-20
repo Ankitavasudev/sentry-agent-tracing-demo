@@ -61,6 +61,30 @@ python agent.py 223
 
 For the challenge submission, run it with a real Sentry DSN and LLM key.
 
+## Web app (Issue Triage Copilot)
+
+A small FastAPI app with a UI on top of the same agent:
+
+```powershell
+$env:MOCK_LLM="1"
+.\.venv\Scripts\python -m uvicorn app:app --port 8765
+```
+
+Open http://127.0.0.1:8765, type an issue number (223, 213, 261) and watch
+the agent timeline: every model step and tool call with its latency.
+
+Tests (no keys, no network to the model):
+
+```powershell
+.\.venv\Scripts\python -m pytest -q
+```
+
+Deploy for a live demo (needed for hackathons): create a free Render web
+service from this repo - `render.yaml` already has the build and start
+commands. Add `SENTRY_DSN` / `LLM_API_KEY` in the Render dashboard if you
+want real traces and answers.
+
+
 ## 3. Run it (this creates the traces)
 
 ```powershell

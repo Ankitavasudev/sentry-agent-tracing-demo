@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue Triage Copilot</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --panel: #131824;
+    --line: #232c3d;
+    --text: #e8edf5;
+    --muted: #93a0b4;
+    --accent: #7c9cff;
+    --teal: #3ddbb4;
+    --amber: #ffb454;
+    --red: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background:
+      radial-gradient(900px 500px at 15% -10%, #1b2440 0%, transparent 60%),
+      radial-gradient(700px 400px at 100% 0%, #14332e 0%, transparent 55%),
+      var(--bg);
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 3rem 1rem 4rem; }
+  .brand { display: flex; align-items: center; gap: .6rem; font-weight: 800; letter-spacing: .2px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 14px var(--teal); }
+  h1 { font-size: 2rem; margin: .8rem 0 .3rem; line-height: 1.15; }
+  .sub { color: var(--muted); margin: 0 0 1.8rem; }
+  form { display: flex; gap: .6rem; flex-wrap: wrap; }
+  input[type="number"] {
+    flex: 1 1 180px; min-width: 0; padding: .85rem 1rem; font-size: 1rem;
+    color: var(--text); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; outline: none;
+  }
+  input[type="number"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #7c9cff22; }
+  button {
+    padding: .85rem 1.4rem; font-size: 1rem; font-weight: 700; cursor: pointer;
+    color: #0b0e14; background: linear-gradient(135deg, var(--accent), var(--teal));
+    border: 0; border-radius: 12px; transition: transform .08s ease, filter .15s;
+  }
+  button:hover { filter: brightness(1.08); }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .55; cursor: wait; }
+  .hint { color: var(--muted); font-size: .85rem; margin-top: .6rem; }
+  .hint code { color: var(--text); background: #ffffff10; padding: .1rem .35rem; border-radius: 6px; }
+
+  #out { margin-top: 2rem; display: grid; gap: 1rem; }
+  .card {
+    background: linear-gradient(180deg, #151b29, #121722);
+    border: 1px solid var(--line); border-radius: 16px; padding: 1.2rem 1.3rem;
+    animation: rise .25s ease both;
+  }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .issue-head { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .iid { color: var(--accent); font-weight: 800; }
+  .issue-head a { color: var(--text); font-weight: 700; text-decoration: none; }
+  .issue-head a:hover { text-decoration: underline; }
+  .state { font-size: .72rem; color: var(--muted); border: 1px solid var(--line); padding: 0 .45rem; border-radius: 999px; }
+  .grid { display: grid; grid-template-columns: 120px 1fr; gap: .5rem 1rem; margin-top: .9rem; align-items: start; }
+  .grid b { color: var(--muted); font-weight: 600; font-size: .85rem; }
+  .prio { display: inline-block; font-weight: 800; padding: .1rem .6rem; border-radius: 999px; background: #3a2a12; color: var(--amber); }
+  .tag { display: inline-block; font-size: .78rem; padding: .1rem .55rem; margin: .1rem .25rem .1rem 0; border-radius: 999px; background: #1f2a44; color: #9db9ff; }
+  .tag.real { background: #1d3326; color: #8fe0a8; }
+  .muted { color: var(--muted); }
+
+  .timeline { list-style: none; margin: .4rem 0 0; padding: 0; }
+  .step { display: grid; grid-template-columns: 28px 1fr auto; gap: .6rem; padding: .55rem 0; border-bottom: 1px dashed #ffffff0d; animation: rise .2s ease both; }
+  .step:last-child { border-bottom: 0; }
+  .badge { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; font-size: .72rem; font-weight: 800; }
+  .badge.model { background: #2a2350; color: #b9a8ff; }
+  .badge.tool { background: #173a33; color: var(--teal); }
+  .badge.err { background: #3a1a1a; color: var(--red); }
+  .step .name { font-weight: 700; }
+  .step .sum { color: var(--muted); font-size: .85rem; word-break: break-word; }
+  .step .ms { color: var(--muted); font-size: .8rem; white-space: nowrap; }
+  .foot { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; color: var(--muted); font-size: .8rem; margin-top: .9rem; }
+  .mock { color: var(--amber); }
+  .error { border-color: #5a2626; color: #ffb3b3; }
+  .loader { display: inline-block; width: 14px; height: 14px; border: 2px solid #ffffff40; border-top-color: #0b0e14; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: .4rem; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><span class="dot"></span> Issue Triage Copilot</div>
+  <h1>Paste an issue number. Watch the agent work.</h1>
+  <p class="sub">Live GitLab data, tool-calling agent, every step timed. Traced with Sentry Agent Tracing.</p>
+
+  <form id="f">
+    <input id="iid" type="number" min="1" value="223" aria-label="GitLab issue number" required>
+    <button id="go" type="submit">Triage issue</button>
+  </form>
+  <p class="hint">Try <code>223</code>, <code>213</code> or <code>261</code> from gitlab-org/analytics-section/platform-insights/core.</p>
+
+  <section id="out" aria-live="polite"></section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function stepRow(s) {
+  const isModel = s.type === "model";
+  const cls = s.ok === false ? "err" : (isModel ? "model" : "tool");
+  const label = s.ok === false ? "!" : (isModel ? "M" : "T");
+  return `<li class="step">
+    <span class="badge ${cls}">${label}</span>
+    <span>
+      <span class="name">${esc(s.name)}</span>
+      <div class="sum">${esc(s.summary || "")}</div>
+    </span>
+    <span class="ms">${esc(s.ms)} ms</span>
+  </li>`;
+}
+
+function render(r) {
+  const t = r.triage || {};
+  const issue = r.issue || {};
+  const steps = (r.steps || []).map(stepRow).join("");
+  const suggested = (t.labels || []).map((x) => `<span class="tag">${esc(x)}</span>`).join("") || `<span class="muted">none</span>`;
+  const existing = (issue.labels || []).map((x) => `<span class="tag real">${esc(x)}</span>`).join("") || `<span class="muted">none</span>`;
+  $("#out").innerHTML = `
+    <article class="card">
+      <div class="issue-head">
+        <span class="iid">#${esc(issue.iid)}</span>
+        <a href="${esc(issue.url)}" target="_blank" rel="noopener">${esc(issue.title)}</a>
+        <span class="state">${esc(issue.state || "")}</span>
+      </div>
+      <div class="grid">
+        <b>Priority</b><span><span class="prio">${esc(t.priority || "-")}</span></span>
+        <b>Summary</b><span>${esc(t.summary || r.final || "")}</span>
+        <b>Why</b><span>${esc(t.reason || "")}</span>
+        <b>Labels now</b><span>${existing}</span>
+        <b>Suggested</b><span>${suggested}</span>
+      </div>
+      <div class="foot">
+        <span>${r.tokens ? r.tokens.prompt + r.tokens.completion : 0} tokens</span>
+        ${r.mock ? `<span class="mock">dry run: triage answer is mocked (no LLM key)</span>` : `<span></span>`}
+      </div>
+    </article>
+    <article class="card">
+      <div class="issue-head"><a>Agent timeline</a><span class="state">${(r.steps || []).length} steps</span></div>
+      <ul class="timeline">${steps}</ul>
+    </article>`;
+}
+
+$("#f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const iid = $("#iid").value;
+  const btn = $("#go");
+  btn.disabled = true;
+  btn.innerHTML = `<span class="loader"></span>Working...`;
+  $("#out").innerHTML = "";
+  try {
+    const res = await fetch(`/api/triage/${iid}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    render(data);
+  } catch (err) {
+    $("#out").innerHTML = `<article class="card error">Could not triage #${esc(iid)}: ${esc(err.message)}</article>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Triage issue";
+  }
+});
+</script>
+</body>
+</html>

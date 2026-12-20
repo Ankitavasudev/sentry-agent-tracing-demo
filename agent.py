@@ -310,8 +310,20 @@ def mock_step(messages: list, state: dict):
 # ---------------------------------------------------------------------------
 # Agent loop
 # ---------------------------------------------------------------------------
-def run_agent(iid: int) -> dict | None:
-    """invoke_agent -> (chat -> tool)* -> final JSON answer."""
+def run_agent(iid: int, on_step=None) -> dict:
+    """invoke_agent -> (chat -> tool)* -> final JSON answer.
+
+    Returns the final answer, parsed triage, the step timeline, token usage
+    and basic issue info. ``on_step(step)`` is called for every model/tool
+    step (used by the CLI and the web UI).
+    """
+    steps: list[dict] = []
+
+    def emit(step: dict) -> None:
+        steps.append(step)
+        if on_step:
+            on_step(step)
+
     input_messages = [
         {
             "role": "user",
@@ -339,9 +351,21 @@ def run_agent(iid: int) -> dict | None:
         prompt_tokens = completion_tokens = 0
 
         for _ in range(MAX_STEPS):
+            started = time.perf_counter()
             content, calls, usage = call_model(messages, state)
+            took = int((time.perf_counter() - started) * 1000)
             prompt_tokens += getattr(usage, "prompt_tokens", 0)
             completion_tokens += getattr(usage, "completion_tokens", 0)
+
+            emit(
+                {
+                    "type": "model",
+                    "name": "mock-model" if MOCK_LLM else MODEL,
+                    "ms": took,
+                    "summary": (content or "")[:140]
+                    or f"{len(calls)} tool call(s) requested",
+                }
+            )
 
             if not calls:
                 final = content
@@ -365,14 +389,42 @@ def run_agent(iid: int) -> dict | None:
                 }
             )
             for c in calls:
+                started = time.perf_counter()
                 result = execute_tool(c["name"], c["arguments"])
+                took = int((time.perf_counter() - started) * 1000)
+
                 if c["name"] == "fetch_issue" and result.get("ok"):
                     state["title"] = result["result"]["title"]
+                    state["labels"] = result["result"].get("labels", [])
+                    state["issue_state"] = result["result"].get("state")
+
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": c["id"],
                         "content": json.dumps(result)[:4000],
+                    }
+                )
+
+                if result.get("ok"):
+                    r = result["result"]
+                    if isinstance(r, dict):
+                        summary = f"#{r.get('iid')} {r.get('title', '')}".strip()
+                    elif isinstance(r, list):
+                        summary = f"{len(r)} result(s)"
+                    else:
+                        summary = str(r)[:120]
+                else:
+                    summary = result.get("error", "error")
+
+                emit(
+                    {
+                        "type": "tool",
+                        "name": c["name"],
+                        "arguments": c["arguments"],
+                        "ms": took,
+                        "ok": bool(result.get("ok")),
+                        "summary": str(summary)[:160],
                     }
                 )
 
@@ -388,13 +440,25 @@ def run_agent(iid: int) -> dict | None:
         agent_span.set_attribute("gen_ai.usage.prompt_tokens", prompt_tokens)
         agent_span.set_attribute("gen_ai.usage.completion_tokens", completion_tokens)
 
-        print(f"\n--- issue #{iid} ---")
         try:
-            print(json.dumps(json.loads(final), indent=2))
+            triage = json.loads(final)
         except (json.JSONDecodeError, TypeError):
-            print(final)
-        print(f"[tokens] prompt={prompt_tokens} completion={completion_tokens}")
-        return final
+            triage = None
+
+        return {
+            "final": final,
+            "triage": triage,
+            "steps": steps,
+            "tokens": {"prompt": prompt_tokens, "completion": completion_tokens},
+            "issue": {
+                "iid": iid,
+                "title": state.get("title", f"issue #{iid}"),
+                "state": state.get("issue_state", ""),
+                "labels": state.get("labels", []),
+                "url": f"https://gitlab.com/{PROJECT}/-/work_items/{iid}",
+            },
+            "mock": MOCK_LLM,
+        }
 
 
 if __name__ == "__main__":
@@ -402,7 +466,16 @@ if __name__ == "__main__":
     for iid in iids:
         started = time.time()
         try:
-            run_agent(iid)
+            res = run_agent(iid)
+            print(f"\n--- issue #{iid} ---")
+            if res["triage"]:
+                print(json.dumps(res["triage"], indent=2))
+            else:
+                print(res["final"])
+            print(
+                f"[tokens] prompt={res['tokens']['prompt']} "
+                f"completion={res['tokens']['completion']}"
+            )
         except Exception as exc:  # noqa: BLE001
             sentry_sdk.capture_exception(exc)
             print(f"\n--- issue #{iid} FAILED: {exc}")
