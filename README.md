@@ -49,6 +49,18 @@ Copy `.env.example` to `.env` and fill it in:
 Copy-Item .env.example .env
 ```
 
+### Dry run without any key
+
+The GitLab tool calls are real even without keys; only the model answer is
+canned when `MOCK_LLM=1`:
+
+```powershell
+$env:MOCK_LLM="1"
+python agent.py 223
+```
+
+For the challenge submission, run it with a real Sentry DSN and LLM key.
+
 ## 3. Run it (this creates the traces)
 
 ```powershell

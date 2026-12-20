@@ -45,10 +45,16 @@ sentry_sdk.init(
 # Import after Sentry init so the OpenAI client is auto-instrumented.
 from openai import OpenAI  # noqa: E402
 
-client = OpenAI(
-    api_key=os.environ.get("LLM_API_KEY"),
-    base_url=os.environ.get("LLM_BASE_URL") or None,
-)
+# MOCK_LLM=1 lets the agent run without any API key (dry run / CI).
+# The GitLab tool calls are still real; only the model answer is canned.
+MOCK_LLM = os.environ.get("MOCK_LLM") == "1"
+
+client = None
+if not MOCK_LLM:
+    client = OpenAI(
+        api_key=os.environ.get("LLM_API_KEY"),
+        base_url=os.environ.get("LLM_BASE_URL") or None,
+    )
 MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
 
 GITLAB_API = "https://gitlab.com/api/v4"
@@ -144,6 +150,28 @@ def search_issues(query: str) -> list[dict]:
             raise
 
 
+def call_model(prompt: str) -> tuple[str, int, int]:
+    """Ask the LLM. Returns (answer, prompt_tokens, completion_tokens)."""
+    if MOCK_LLM:
+        return (
+            "[mock] Summary: dry run without an LLM key.\n"
+            "Labels: collector, config, bug\n"
+            "Priority: P2 (placeholder - run with a real key for a real answer)",
+            0,
+            0,
+        )
+    resp = client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
+    )
+    return (
+        resp.choices[0].message.content,
+        resp.usage.prompt_tokens,
+        resp.usage.completion_tokens,
+    )
+
+
 def triage(iid: int) -> str:
     """One agent run: invoke_agent -> tools -> model -> final answer."""
     input_messages = [
@@ -178,13 +206,7 @@ def triage(iid: int) -> str:
             f"Similar issues found: {similar}"
         )
 
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-        )
-        answer = resp.choices[0].message.content
-        usage = resp.usage
+        answer, prompt_tokens, completion_tokens = call_model(prompt)
 
         agent_span.set_attribute(
             "gen_ai.output.messages",
@@ -195,9 +217,7 @@ def triage(iid: int) -> str:
 
         print(f"\n--- issue #{iid} ---")
         print(answer)
-        print(
-            f"[tokens] prompt={usage.prompt_tokens} completion={usage.completion_tokens}"
-        )
+        print(f"[tokens] prompt={prompt_tokens} completion={completion_tokens}")
         return answer
 
 
